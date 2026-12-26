@@ -11,6 +11,7 @@ let currentVolume = 1.0;
 let isMuted = false;
 let previousVolume = 1.0;
 let currentAudioBlob = null;
+let activeObjectUrl = null;
 
 /** 从 CSS 变量读取波形配色，与当前主题保持一致 */
 export function getThemeColors() {
@@ -87,9 +88,17 @@ export function loadAudioFile(file) {
   if (!wavesurfer) return Promise.resolve(0);
   ensureAudioContextActive();
   currentAudioBlob = file;
+  if (activeObjectUrl) {
+    URL.revokeObjectURL(activeObjectUrl);
+    activeObjectUrl = null;
+  }
 
   return new Promise((resolve, reject) => {
+    let settled = false;
     const onReady = () => {
+      if (settled) return;
+      settled = true;
+      wavesurfer.un('error', onError);
       // 保持当前变速与音量设置
       if (currentPlaybackRate !== 1.0) {
         wavesurfer.setPlaybackRate(currentPlaybackRate);
@@ -97,13 +106,20 @@ export function loadAudioFile(file) {
       wavesurfer.setVolume(isMuted ? 0 : currentVolume);
       resolve(wavesurfer.getDuration());
     };
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      wavesurfer.un('ready', onReady);
+      reject(err);
+    };
 
     wavesurfer.once('ready', onReady);
-    wavesurfer.once('error', (err) => reject(err));
+    wavesurfer.once('error', onError);
 
     wavesurfer.loadBlob(file).catch(() => {
-      const url = URL.createObjectURL(file);
-      wavesurfer.load(url);
+      if (settled) return;
+      activeObjectUrl = URL.createObjectURL(file);
+      wavesurfer.load(activeObjectUrl);
     });
   });
 }
@@ -228,6 +244,10 @@ export function onPlayStateChange(cb) {
 }
 
 export function destroy() {
+  if (activeObjectUrl) {
+    URL.revokeObjectURL(activeObjectUrl);
+    activeObjectUrl = null;
+  }
   if (wavesurfer) {
     try {
       wavesurfer.destroy();

@@ -2,8 +2,29 @@
  * 核心主应用逻辑 — 事件绑定、数据同步、快捷键调度与弹窗控制
  */
 
-import { parseLRC, formatShortTime, serializeLRC, offsetLyricsTime, shiftFollowingLyrics } from './lrc-parser.js';
-import { exportLRC, downloadLRC, copyToClipboard } from './export.js';
+import {
+  parseLRC,
+  formatShortTime,
+  serializeLRC,
+  offsetLyricsTime,
+  shiftFollowingLyrics,
+  cjkSpaceText,
+} from './lrc-parser.js';
+import {
+  parseAnyLyrics,
+  mergeBilingualLyrics,
+  analyzeLyrics,
+  autoFixLyrics,
+} from './subtitles.js';
+import { decodeTextBytes } from './encoding.js';
+import {
+  saveDraft,
+  loadDraft,
+  clearDraft,
+  saveThemePreference,
+  loadThemePreference,
+} from './storage.js';
+import { exportByFormat, downloadTextFile, copyToClipboard } from './export.js';
 import { parseAudioInfo } from './audio-info.js';
 import { HistoryManager } from './history.js';
 import { showToast } from './toast.js';
@@ -11,10 +32,11 @@ import {
   initWaveSurfer, loadAudioFile, getDuration, getCurrentTime, getAudioInfo,
   seekTo, togglePlayback, onTimeUpdate, onPlayStateChange, skipTime,
   setPlaybackRate, getPlaybackRate, isPlaying, play, pause,
+  toggleMute, getMuted, updateWaveformColors,
 } from './waveform.js';
 import {
   initTracks, renderTracks, updatePlayhead, autoScroll, highlightBlock,
-  lockAutoScroll, unlockAutoScroll,
+  lockAutoScroll, unlockAutoScroll, filterTracks,
   selectBlock, getSelectedLyricId, selectNextLyric, selectPrevLyric,
   editSelectedLyric, scrollToTime
 } from './tracks.js';
@@ -26,6 +48,13 @@ let audioFileName = '';
 let audioFileMeta = null;
 let currentHighlightIdx = -1;
 let lockShift = false;
+let loopLineEnabled = false;
+let tapSyncActive = false;
+let tapSyncCursor = 0;
+let draftTimer = null;
+let currentTheme = 'auto';
+let searchMatches = [];
+let searchMatchPos = -1;
 
 const history = new HistoryManager(80);
 
@@ -66,6 +95,15 @@ function fmtChannels(n) {
   return `${n} 声道`;
 }
 
+function scheduleDraftSave() {
+  if (draftTimer) clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    if (lyricsData.length > 0 || currentMeta.ti || currentMeta.ar) {
+      saveDraft({ meta: currentMeta, lyrics: lyricsData, audioFileName });
+    }
+  }, 400);
+}
+
 function syncAndRender(recordHistory = false, actionDesc = '') {
   lyricsData.sort((a, b) => a.time - b.time);
   renderTracks(lyricsData, getDuration());
@@ -74,6 +112,10 @@ function syncAndRender(recordHistory = false, actionDesc = '') {
   if (recordHistory) {
     history.push(lyricsData, currentMeta, actionDesc);
   }
+  if (tapSyncActive) {
+    updateTapSyncHud();
+  }
+  scheduleDraftSave();
 }
 
 // 调整单行时间戳；锁定开启时，后续行按相同偏移量同步平移
@@ -82,7 +124,11 @@ function adjustLyricTime(item, oldTime, newTime, actionDesc) {
   item.time = newTime;
   if (lockShift && delta !== 0) {
     const dur = getDuration();
-    shiftFollowingLyrics(lyricsData, item, delta, { minTime: 0, maxTime: dur > 0 ? dur : Infinity });
+    shiftFollowingLyrics(lyricsData, item, delta, {
+      minTime: 0,
+      maxTime: dur > 0 ? dur : Infinity,
+      oldTime,
+    });
   }
   syncAndRender(true, actionDesc);
 }
@@ -306,6 +352,9 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btn-shortcuts-ok').addEventListener('click', () => {
     shortcutsModal.classList.remove('open');
   });
+  shortcutsModal.addEventListener('click', (e) => {
+    if (e.target === shortcutsModal) shortcutsModal.classList.remove('open');
+  });
 
   // 赞助弹窗
   const sponsorModal = document.getElementById('sponsor-modal');
@@ -315,6 +364,18 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btn-sponsor-close').addEventListener('click', () => {
     sponsorModal.classList.remove('open');
   });
+  sponsorModal.addEventListener('click', (e) => {
+    if (e.target === sponsorModal) sponsorModal.classList.remove('open');
+  });
+
+  // 新增 Pro 功能模块初始化
+  setupThemeControl();
+  setupMuteAndLoop();
+  setupTapSync();
+  setupSearchBar();
+  setupBilingualModal();
+  setupDiagnosticsModal();
+  setupDraftRecovery();
 
   // 文本模式 (Raw LRC) 弹窗
   setupRawModal();
@@ -322,15 +383,30 @@ document.addEventListener('DOMContentLoaded', () => {
   // 批量平移弹窗
   setupOffsetModal();
 
-  // 导出 LRC 弹窗
+  // 多格式导出弹窗
   setupExportModal();
 
   // 底部元数据输入绑定
   setupMetaInputs();
 
-  // 播放头和高亮时间同步
+  // 播放头和高亮时间同步（含单句循环）
   onTimeUpdate(() => {
     const actual = getCurrentTime();
+    if (loopLineEnabled && isPlaying()) {
+      const selId = getSelectedLyricId();
+      const idx = selId ? lyricsData.findIndex(l => l.__id === selId) : -1;
+      if (idx >= 0) {
+        const startT = lyricsData[idx].time;
+        const nextT = idx + 1 < lyricsData.length ? lyricsData[idx + 1].time : startT + 4.0;
+        const loopEnd = Math.max(startT + 0.5, nextT);
+        if (actual >= loopEnd) {
+          seekTo(startT);
+          updatePlayhead(startT);
+          highlightCurrentLyric(startT);
+          return;
+        }
+      }
+    }
     updatePlayhead(actual);
     updatePlaybackTime(actual);
     autoScroll(actual);
@@ -395,9 +471,10 @@ function setupDragAndDrop() {
     for (const file of files) {
       const ext = (file.name.split('.').pop() || '').toLowerCase();
       const AUDIO_EXTS = ['mp3', 'mp4', 'm4a', 'aac', 'wav', 'wave', 'ogg', 'oga', 'flac', 'opus', 'webm', 'm4b', 'aiff', 'aif'];
+      const LYRICS_EXTS = ['lrc', 'srt', 'vtt', 'ass', 'ssa', 'txt'];
       if ((file.type || '').startsWith('audio/') || AUDIO_EXTS.includes(ext)) {
         audioFile = file;
-      } else if (['lrc', 'txt'].includes(ext) || file.type.includes('text')) {
+      } else if (LYRICS_EXTS.includes(ext) || file.type.includes('text')) {
         lrcFile = file;
       }
     }
@@ -454,24 +531,33 @@ async function processAudioFile(file) {
   }
 }
 
-// 处理 LRC 文件
-function processLrcFile(file) {
-  const reader = new FileReader();
-  reader.onload = (evt) => {
-    const content = evt.target.result;
-    const { meta, lyrics } = parseLRC(content);
+// 处理歌词/字幕文件（支持 LRC/SRT/VTT/ASS/TXT 与 UTF-8/UTF-16/GB18030/Shift-JIS/EUC-KR 自动识别）
+async function processLrcFile(file) {
+  try {
+    const buf = await file.arrayBuffer();
+    const { text: content, encoding } = decodeTextBytes(buf, 'auto');
+    const { format, meta, lyrics } = parseAnyLyrics(content, file.name);
     if (lyrics.length === 0 && Object.keys(meta).length === 0) {
       showToast('未能从文件中提取出有效歌词，请检查格式', 'warning', 3000);
       return;
     }
     currentMeta = { ...currentMeta, ...meta };
-    lyricsData = lyrics.map(l => ({ time: l.time, text: l.text }));
+    lyricsData = lyrics.map(l => ({
+      time: l.time,
+      text: l.text,
+      ...(l.endTime != null ? { endTime: l.endTime } : {}),
+    }));
     syncMetaInputs();
-    syncAndRender(true, `导入歌词: ${file.name}`);
-    showToast(`已成功导入 ${lyrics.length} 行歌词`, 'success', 2500);
-  };
-  reader.onerror = () => showToast('读取歌词文件失败', 'error', 3000);
-  reader.readAsText(file);
+    syncAndRender(true, `导入 ${format.toUpperCase()}: ${file.name}`);
+    const encTag = encoding !== 'utf-8' ? ` · 识别编码 ${encoding.toUpperCase()}` : '';
+    showToast(`已导入 ${lyrics.length} 行 (${format.toUpperCase()}${encTag})`, 'success', 2800);
+    if (format === 'txt' && lyrics.length > 0) {
+      showToast('纯文本已载入，可点击顶部「打轴」进入卡点模式', 'info', 3000);
+    }
+  } catch (err) {
+    console.error('读取歌词文件失败:', err);
+    showToast('读取歌词文件失败', 'error', 3000);
+  }
 }
 
 // 添加歌词行
@@ -551,10 +637,34 @@ function handleTrackAction(type, ...args) {
       scrollToTime(cur);
       break;
     }
+    case 'loaddemo': {
+      loadDemoLyrics();
+      break;
+    }
     case 'getcurrenttime': {
       return getCurrentTime();
     }
   }
+}
+
+function loadDemoLyrics() {
+  currentMeta = {
+    ti: '夜に駆ける (示例双语)',
+    ar: 'YOASOBI',
+    al: 'THE BOOK',
+    by: 'iLRC Studio',
+  };
+  lyricsData = [
+    { time: 1.2, text: '沈むように溶けてゆくように\n仿佛要沉没般 仿佛要融化般' },
+    { time: 6.4, text: '二人だけの空が広がる夜に\n在只有两人的天空延展的夜晚' },
+    { time: 12.1, text: '「さよなら」だけだった\n仅仅一句「再见」' },
+    { time: 15.8, text: 'その一言で全てが分かった\n仅仅这一句话便明白了一切' },
+    { time: 20.5, text: '日が沈み出した空と君の姿\n日落的暮空与你的身影' },
+    { time: 26.0, text: 'フェンス越しに重なっていた\n隔着围栏重叠在了一起' },
+  ];
+  syncMetaInputs();
+  syncAndRender(true, '加载双语演示歌词');
+  showToast('已载入双语演示歌词，可体验编辑、体检、打轴或导出 ASS/SRT/LRC', 'success', 3200);
 }
 
 // 底部元数据栏与同步
@@ -608,17 +718,21 @@ function setupRawModal() {
 
   btnApply.addEventListener('click', () => {
     const text = textarea.value;
-    const { meta, lyrics } = parseLRC(text);
+    const { format, meta, lyrics } = parseAnyLyrics(text);
     if (!lyrics.length && !Object.keys(meta).length && text.trim()) {
       showToast('未能解析出歌词内容，请检查格式', 'warning', 2500);
       return;
     }
     currentMeta = { ...currentMeta, ...meta };
-    lyricsData = lyrics.map(l => ({ time: l.time, text: l.text }));
+    lyricsData = lyrics.map(l => ({
+      time: l.time,
+      text: l.text,
+      ...(l.endTime != null ? { endTime: l.endTime } : {}),
+    }));
     syncMetaInputs();
-    syncAndRender(true, '文本模式更新歌词');
+    syncAndRender(true, `文本模式更新 (${format.toUpperCase()})`);
     close();
-    showToast(`已应用 ${lyrics.length} 行歌词到时间轴`, 'success', 2500);
+    showToast(`已应用 ${lyrics.length} 行 (${format.toUpperCase()}) 到时间轴`, 'success', 2500);
   });
 }
 
@@ -663,7 +777,7 @@ function setupOffsetModal() {
   });
 }
 
-// 导出弹窗
+// 多格式导出弹窗
 function setupExportModal() {
   const modal = document.getElementById('export-modal');
   const btnOpen = document.getElementById('btn-export');
@@ -671,8 +785,50 @@ function setupExportModal() {
   const btnConfirm = document.getElementById('btn-export-confirm');
   const btnCopy = document.getElementById('btn-export-copy');
   const filenameInput = document.getElementById('export-filename');
+  const suffixEl = document.getElementById('export-suffix');
+  const downloadLabelEl = document.getElementById('btn-export-download-label');
   const preciseCheckbox = document.getElementById('export-precise');
+  const bomCheckbox = document.getElementById('export-bom');
+  const txtTsCheckbox = document.getElementById('export-txt-timestamps');
+  const previewEl = document.getElementById('export-preview');
+  const formatTabs = document.querySelectorAll('#export-format-tabs .format-tab');
   const fields = ['ti', 'ar', 'al', 'by'];
+  let activeFormat = 'lrc';
+
+  function buildExportText() {
+    for (const key of fields) {
+      const input = document.getElementById(`export-${key}`);
+      if (input) currentMeta[key] = input.value.trim();
+    }
+    return exportByFormat(currentMeta, lyricsData, activeFormat, {
+      precise: preciseCheckbox.checked,
+      bom: bomCheckbox.checked,
+      includeTimestamps: txtTsCheckbox.checked,
+      duration: getDuration(),
+    });
+  }
+
+  function refreshExportPreview() {
+    if (suffixEl) suffixEl.textContent = `.${activeFormat}`;
+    if (downloadLabelEl) downloadLabelEl.textContent = `下载 .${activeFormat.toUpperCase()} 文件`;
+    if (previewEl) previewEl.value = buildExportText();
+  }
+
+  formatTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      activeFormat = tab.dataset.format || 'lrc';
+      formatTabs.forEach((t) => t.classList.toggle('active', t === tab));
+      refreshExportPreview();
+    });
+  });
+
+  [preciseCheckbox, bomCheckbox, txtTsCheckbox].forEach((el) => {
+    if (el) el.addEventListener('change', refreshExportPreview);
+  });
+  fields.forEach((key) => {
+    const input = document.getElementById(`export-${key}`);
+    if (input) input.addEventListener('input', refreshExportPreview);
+  });
 
   btnOpen.addEventListener('click', () => {
     if (lyricsData.length === 0) {
@@ -690,6 +846,7 @@ function setupExportModal() {
       if (input) input.value = currentMeta[key] || '';
     }
 
+    refreshExportPreview();
     modal.classList.add('open');
     filenameInput.focus();
   });
@@ -700,20 +857,13 @@ function setupExportModal() {
     if (e.target === modal) close();
   });
 
-  // 复制纯文本
+  // 复制文本
   btnCopy.addEventListener('click', async () => {
-    for (const key of fields) {
-      const val = document.getElementById(`export-${key}`).value.trim();
-      currentMeta[key] = val;
-    }
+    const text = buildExportText();
     syncMetaInputs();
-
-    const text = exportLRC(currentMeta, lyricsData, {
-      precise: preciseCheckbox.checked
-    });
     const success = await copyToClipboard(text);
     if (success) {
-      showToast('LRC 歌词已成功复制到剪贴板', 'success', 2500);
+      showToast(`${activeFormat.toUpperCase()} 内容已复制到剪贴板`, 'success', 2500);
       close();
     } else {
       showToast('复制失败，请重试', 'error', 2500);
@@ -722,19 +872,366 @@ function setupExportModal() {
 
   // 下载文件
   btnConfirm.addEventListener('click', () => {
-    for (const key of fields) {
-      const val = document.getElementById(`export-${key}`).value.trim();
-      currentMeta[key] = val;
-    }
+    const text = buildExportText();
     syncMetaInputs();
-
-    const filename = (filenameInput.value.trim() || 'lyrics') + '.lrc';
-    const text = exportLRC(currentMeta, lyricsData, {
-      precise: preciseCheckbox.checked
-    });
-    downloadLRC(text, filename);
+    const base = (filenameInput.value.trim() || 'lyrics').replace(/\.(lrc|srt|vtt|ass|txt)$/i, '');
+    const filename = `${base}.${activeFormat}`;
+    downloadTextFile(text, filename, activeFormat);
     showToast(`已保存文件: ${filename}`, 'success', 2500);
     close();
+  });
+}
+
+// 主题切换 (Auto / Dark / Light)
+function applyTheme(theme) {
+  currentTheme = theme;
+  if (theme === 'auto') {
+    document.documentElement.removeAttribute('data-theme');
+  } else {
+    document.documentElement.setAttribute('data-theme', theme);
+  }
+  saveThemePreference(theme);
+  updateWaveformColors();
+}
+
+function setupThemeControl() {
+  const saved = loadThemePreference();
+  applyTheme(saved);
+  const btn = document.getElementById('btn-theme');
+  if (!btn) return;
+  const order = ['auto', 'dark', 'light'];
+  const labels = { auto: '跟随系统', dark: '深色模式', light: '浅色模式' };
+  btn.addEventListener('click', () => {
+    const next = order[(order.indexOf(currentTheme) + 1) % order.length];
+    applyTheme(next);
+    showToast(`主题切换: ${labels[next]}`, 'info', 1500);
+  });
+}
+
+// 静音与单句循环
+function setupMuteAndLoop() {
+  const muteBtn = document.getElementById('btn-mute');
+  if (muteBtn) {
+    muteBtn.addEventListener('click', () => {
+      const muted = toggleMute();
+      muteBtn.classList.toggle('btn-active-accent', muted);
+      showToast(muted ? '已静音' : '已取消静音', 'info', 1200);
+    });
+  }
+  const loopBtn = document.getElementById('btn-loop-line');
+  if (loopBtn) {
+    loopBtn.addEventListener('click', () => {
+      loopLineEnabled = !loopLineEnabled;
+      loopBtn.classList.toggle('btn-active-accent', loopLineEnabled);
+      loopBtn.setAttribute('aria-pressed', String(loopLineEnabled));
+      showToast(loopLineEnabled ? '已开启单句循环精调' : '已关闭单句循环', 'info', 1500);
+    });
+  }
+}
+
+// 卡点打轴工作室 (Tap-to-Sync)
+function updateTapSyncHud() {
+  const curEl = document.getElementById('tap-current-text');
+  const nextEl = document.getElementById('tap-next-text');
+  const progEl = document.getElementById('tap-progress');
+  const total = lyricsData.length;
+  if (tapSyncCursor >= total) tapSyncCursor = Math.max(0, total - 1);
+  if (progEl) progEl.textContent = total ? `${tapSyncCursor + 1} / ${total}` : '0 / 0';
+  if (curEl) curEl.textContent = total && lyricsData[tapSyncCursor] ? (lyricsData[tapSyncCursor].text || '(空行)') : '请导入或粘贴歌词';
+  if (nextEl) nextEl.textContent = total && lyricsData[tapSyncCursor + 1] ? (lyricsData[tapSyncCursor + 1].text || '(空行)') : '--';
+  if (total && lyricsData[tapSyncCursor]) {
+    selectBlock(lyricsData[tapSyncCursor].__id);
+  }
+}
+
+function stampTapSyncLine() {
+  if (!tapSyncActive || lyricsData.length === 0) return;
+  if (tapSyncCursor >= lyricsData.length) {
+    showToast('已到达最后一行歌词', 'info', 1500);
+    return;
+  }
+  const t = Math.round(getCurrentTime() * 100) / 100;
+  lyricsData[tapSyncCursor].time = t;
+  if (tapSyncCursor < lyricsData.length - 1) {
+    tapSyncCursor++;
+  }
+  syncAndRender(true, '打轴标定时间戳');
+  if (lyricsData[tapSyncCursor - 1]) {
+    scrollToTime(lyricsData[tapSyncCursor - 1].time);
+  }
+  updateTapSyncHud();
+}
+
+function setupTapSync() {
+  const hud = document.getElementById('tap-hud');
+  const btnToggle = document.getElementById('btn-tap-sync');
+  const btnStamp = document.getElementById('btn-tap-stamp');
+  const btnPrev = document.getElementById('btn-tap-prev');
+  const btnLoad = document.getElementById('btn-tap-load-text');
+  const btnExit = document.getElementById('btn-tap-exit');
+
+  const toggle = (forceState) => {
+    tapSyncActive = typeof forceState === 'boolean' ? forceState : !tapSyncActive;
+    hud.classList.toggle('open', tapSyncActive);
+    btnToggle.classList.toggle('btn-active-accent', tapSyncActive);
+    if (tapSyncActive) {
+      const selId = getSelectedLyricId();
+      const idx = selId ? lyricsData.findIndex(l => l.__id === selId) : 0;
+      tapSyncCursor = idx >= 0 ? idx : 0;
+      updateTapSyncHud();
+      showToast('已进入打轴模式：播放音乐并按 T 键实时标定当前句', 'info', 2600);
+    }
+  };
+
+  btnToggle.addEventListener('click', () => toggle());
+  btnExit.addEventListener('click', () => toggle(false));
+  btnStamp.addEventListener('click', stampTapSyncLine);
+  btnPrev.addEventListener('click', () => {
+    if (tapSyncCursor > 0) {
+      tapSyncCursor--;
+      updateTapSyncHud();
+    }
+  });
+  btnLoad.addEventListener('click', () => {
+    document.getElementById('btn-raw-lrc')?.click();
+  });
+}
+
+// 浮动搜索栏 (Ctrl+F)
+function setupSearchBar() {
+  const bar = document.getElementById('search-bar');
+  const input = document.getElementById('search-input');
+  const countEl = document.getElementById('search-count');
+  const btnOpen = document.getElementById('btn-search-open');
+  const btnPrev = document.getElementById('btn-search-prev');
+  const btnNext = document.getElementById('btn-search-next');
+  const btnClose = document.getElementById('btn-search-close');
+
+  const jumpToMatch = (pos) => {
+    if (!searchMatches.length) {
+      countEl.textContent = '0/0';
+      return;
+    }
+    searchMatchPos = (pos + searchMatches.length) % searchMatches.length;
+    countEl.textContent = `${searchMatchPos + 1}/${searchMatches.length}`;
+    const item = lyricsData[searchMatches[searchMatchPos]];
+    if (item) {
+      selectBlock(item.__id);
+      scrollToTime(item.time);
+    }
+  };
+
+  const runSearch = () => {
+    searchMatches = filterTracks(input.value);
+    searchMatchPos = 0;
+    if (!input.value.trim()) {
+      countEl.textContent = '0/0';
+    } else {
+      jumpToMatch(0);
+    }
+  };
+
+  btnOpen.addEventListener('click', () => {
+    bar.classList.add('open');
+    input.focus();
+    input.select();
+  });
+  btnClose.addEventListener('click', () => {
+    bar.classList.remove('open');
+    input.value = '';
+    filterTracks('');
+    countEl.textContent = '0/0';
+  });
+  input.addEventListener('input', runSearch);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      jumpToMatch(e.shiftKey ? searchMatchPos - 1 : searchMatchPos + 1);
+    } else if (e.key === 'Escape') {
+      btnClose.click();
+    }
+  });
+  btnPrev.addEventListener('click', () => jumpToMatch(searchMatchPos - 1));
+  btnNext.addEventListener('click', () => jumpToMatch(searchMatchPos + 1));
+}
+
+// 双语对齐合并弹窗
+function setupBilingualModal() {
+  const modal = document.getElementById('bilingual-modal');
+  const btnOpen = document.getElementById('btn-bilingual');
+  const btnClose = document.getElementById('btn-bilingual-close');
+  const btnCancel = document.getElementById('btn-bilingual-cancel');
+  const btnApply = document.getElementById('btn-bilingual-apply');
+  const btnFile = document.getElementById('btn-bilingual-file');
+  const fileInput = document.getElementById('bilingual-file-input');
+  const textarea = document.getElementById('bilingual-textarea');
+  const tolInput = document.getElementById('bilingual-tolerance');
+  const modeSelect = document.getElementById('bilingual-mode');
+
+  const close = () => modal.classList.remove('open');
+  btnOpen.addEventListener('click', () => {
+    if (!lyricsData.length) {
+      showToast('请先导入主语言歌词，再执行双语合并', 'warning', 2500);
+      return;
+    }
+    modal.classList.add('open');
+    textarea.focus();
+  });
+  btnClose.addEventListener('click', close);
+  btnCancel.addEventListener('click', close);
+  modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+
+  btnFile.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    const { text } = decodeTextBytes(buf, 'auto');
+    textarea.value = text;
+  });
+
+  btnApply.addEventListener('click', () => {
+    const raw = textarea.value.trim();
+    if (!raw) {
+      showToast('请先粘贴或选择译文歌词', 'warning', 2200);
+      return;
+    }
+    const secParsed = parseAnyLyrics(raw);
+    if (!secParsed.lyrics.length) {
+      showToast('未能从译文中识别有效歌词行', 'warning', 2500);
+      return;
+    }
+    const tol = Math.max(0.05, parseFloat(tolInput.value) || 0.35);
+    const mode = modeSelect.value || 'newline';
+    const res = mergeBilingualLyrics(lyricsData, secParsed.lyrics, { tolerance: tol, mode });
+    lyricsData = res.lyrics;
+    syncAndRender(true, '双语字幕对齐合并');
+    close();
+    showToast(`双语合并完成：成功配对 ${res.matchedCount} 句`, 'success', 2800);
+  });
+}
+
+// 时间轴体检与自动修复弹窗
+function setupDiagnosticsModal() {
+  const modal = document.getElementById('diag-modal');
+  const btnOpen = document.getElementById('btn-diagnostics');
+  const btnClose = document.getElementById('btn-diag-close');
+  const statsEl = document.getElementById('diag-stats');
+  const listEl = document.getElementById('diag-list');
+  const removeEmptyCb = document.getElementById('diag-remove-empty');
+  const stripWordTagsCb = document.getElementById('diag-strip-word-tags');
+  const btnAutoFix = document.getElementById('btn-diag-autofix');
+  const btnCjkSpace = document.getElementById('btn-diag-cjk-space');
+  const btnClearAll = document.getElementById('btn-diag-clear-all');
+
+  function refreshReport() {
+    const report = analyzeLyrics(lyricsData, { duration: getDuration(), meta: currentMeta });
+    const s = report.stats;
+    statsEl.innerHTML = `
+      <div class="diag-stat-card"><div class="diag-stat-num">${s.totalLines}</div><div class="diag-stat-label">总歌词行</div></div>
+      <div class="diag-stat-card"><div class="diag-stat-num">${report.issues.length}</div><div class="diag-stat-label">检测项</div></div>
+      <div class="diag-stat-card"><div class="diag-stat-num">${s.wordTagCount}</div><div class="diag-stat-label">逐字标签行</div></div>
+    `;
+    listEl.innerHTML = '';
+    if (report.issues.length === 0) {
+      const ok = document.createElement('div');
+      ok.className = 'diag-item ok';
+      ok.textContent = '✓ 时间轴结构健康，未发现乱序、越界或重复空洞问题。';
+      listEl.appendChild(ok);
+    } else {
+      for (const issue of report.issues.slice(0, 60)) {
+        const div = document.createElement('div');
+        div.className = 'diag-item';
+        div.textContent = issue.message;
+        if (issue.index >= 0 && lyricsData[issue.index]) {
+          div.addEventListener('click', () => {
+            const item = lyricsData[issue.index];
+            modal.classList.remove('open');
+            selectBlock(item.__id);
+            scrollToTime(item.time);
+          });
+        }
+        listEl.appendChild(div);
+      }
+    }
+  }
+
+  btnOpen.addEventListener('click', () => {
+    refreshReport();
+    modal.classList.add('open');
+  });
+  const close = () => modal.classList.remove('open');
+  btnClose.addEventListener('click', close);
+  modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+
+  btnAutoFix.addEventListener('click', () => {
+    const fixed = autoFixLyrics(currentMeta, lyricsData, {
+      duration: getDuration(),
+      removeEmpty: removeEmptyCb.checked,
+      stripWordTags: stripWordTagsCb.checked,
+      dedupeSameText: true,
+      applyOffset: true,
+    });
+    currentMeta = fixed.meta;
+    lyricsData = fixed.lyrics;
+    syncMetaInputs();
+    syncAndRender(true, '时间轴自动修复');
+    refreshReport();
+    showToast(fixed.actions.length ? `已修复: ${fixed.actions.join('、')}` : '当前时间轴无需额外修复', 'success', 2800);
+  });
+
+  btnCjkSpace.addEventListener('click', () => {
+    if (!lyricsData.length) return;
+    let changed = 0;
+    for (const item of lyricsData) {
+      const next = cjkSpaceText(item.text);
+      if (next !== item.text) {
+        item.text = next;
+        changed++;
+      }
+    }
+    syncAndRender(changed > 0, '中英混排自动加空格');
+    refreshReport();
+    showToast(changed > 0 ? `已为 ${changed} 行歌词添加中英混排空格` : '所有歌词排版已规范', 'success', 2400);
+  });
+
+  btnClearAll.addEventListener('click', () => {
+    lyricsData = [];
+    currentMeta = { ti: '', ar: '', al: '', by: '' };
+    clearDraft();
+    syncMetaInputs();
+    syncAndRender(true, '清空工作区');
+    close();
+    showToast('已清空当前歌词工作区', 'info', 2000);
+  });
+}
+
+// 本地草稿自动恢复
+function setupDraftRecovery() {
+  const draft = loadDraft();
+  if (!draft || (!draft.lyrics.length && !draft.meta?.ti)) return;
+  const banner = document.getElementById('draft-banner');
+  const textEl = document.getElementById('draft-banner-text');
+  const btnRestore = document.getElementById('btn-draft-restore');
+  const btnDiscard = document.getElementById('btn-draft-discard');
+  if (!banner) return;
+
+  const title = draft.meta?.ti ? `《${draft.meta.ti}》` : '未命名草稿';
+  textEl.textContent = `检测到本地自动保存草稿：${title}（共 ${draft.lyrics.length} 行）`;
+  banner.classList.add('visible');
+
+  btnRestore.addEventListener('click', () => {
+    currentMeta = { ti: '', ar: '', al: '', by: '', ...draft.meta };
+    lyricsData = draft.lyrics.map(l => ({ ...l }));
+    syncMetaInputs();
+    syncAndRender(true, '恢复本地草稿');
+    banner.classList.remove('visible');
+    showToast(`已恢复草稿：${draft.lyrics.length} 行歌词`, 'success', 2400);
+  });
+  btnDiscard.addEventListener('click', () => {
+    clearDraft();
+    banner.classList.remove('visible');
   });
 }
 
@@ -779,7 +1276,33 @@ function setupKeyboardShortcuts() {
       return;
     }
 
+    // Ctrl+F / Cmd+F (搜索定位歌词)
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      document.getElementById('btn-search-open')?.click();
+      return;
+    }
+
     if (isInput) return;
+
+    // T (打轴模式：标定当前句时间戳)
+    if (tapSyncActive && e.key.toLowerCase() === 't') {
+      e.preventDefault();
+      stampTapSyncLine();
+      return;
+    }
+
+    // R (单句循环开关) / M (静音)
+    if (e.key.toLowerCase() === 'r') {
+      e.preventDefault();
+      document.getElementById('btn-loop-line')?.click();
+      return;
+    }
+    if (e.key.toLowerCase() === 'm') {
+      e.preventDefault();
+      document.getElementById('btn-mute')?.click();
+      return;
+    }
 
     // Space (播放 / 暂停)
     if (e.code === 'Space') {
@@ -852,8 +1375,13 @@ function setupKeyboardShortcuts() {
       return;
     }
 
-    // Delete 或 Backspace (删除选中行)
+    // Delete 或 Backspace (打轴模式回退上一句 / 普通模式删除选中行)
     if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (tapSyncActive && e.key === 'Backspace') {
+        e.preventDefault();
+        document.getElementById('btn-tap-prev')?.click();
+        return;
+      }
       const id = getSelectedLyricId();
       if (id) {
         e.preventDefault();

@@ -141,28 +141,36 @@ function parseMp3(dv) {
 function parseWav(dv) {
   const end = Math.min(dv.byteLength, 12 + 4096);
   let off = 12;
+  let fmt = null;
+  let dataSize = null;
   while (off + 8 <= end) {
     const id = ascii(dv, off, 4);
     const size = u32le(dv, off + 4);
     if (id === 'fmt ') {
       const audioFormat = u16le(dv, off + 8);
-      if (audioFormat !== 1 && audioFormat !== 0xfffe) return null; // 仅 PCM / WAVE_FORMAT_EXTENSIBLE
+      if (audioFormat !== 1 && audioFormat !== 3 && audioFormat !== 0xfffe) return null; // PCM / IEEE Float / Extensible
       const channels = u16le(dv, off + 8 + 2);
       const sampleRate = u32le(dv, off + 8 + 4);
       const byteRate = u32le(dv, off + 8 + 8);
       if (!sampleRate || !channels) return null;
-      return {
-        format: 'wav',
-        sampleRate,
-        channels,
-        bitrateKbps: byteRate ? Math.round((byteRate * 8) / 1000) : null,
-        durationSec: null,
-      };
+      fmt = { channels, sampleRate, byteRate };
+    } else if (id === 'data') {
+      dataSize = size;
+      if (fmt) break;
     }
     if (size === 0) break;
-    off += 8 + size + (size & 1); // chunk 按 2 字节对齐
+    const step = 8 + size + (size & 1);
+    if (step <= 8) break;
+    off += step;
   }
-  return null;
+  if (!fmt) return null;
+  return {
+    format: 'wav',
+    sampleRate: fmt.sampleRate,
+    channels: fmt.channels,
+    bitrateKbps: fmt.byteRate ? Math.round((fmt.byteRate * 8) / 1000) : null,
+    durationSec: fmt.byteRate && dataSize ? dataSize / fmt.byteRate : null,
+  };
 }
 
 // ---------- FLAC ----------
@@ -254,6 +262,24 @@ function findAtom(dv, start, end, type) {
   return null;
 }
 
+function findAllAtoms(dv, start, end, type) {
+  const result = [];
+  let off = start;
+  while (off + 8 <= end) {
+    let size = u32be(dv, off);
+    const t = ascii(dv, off + 4, 4);
+    let hdr = 8;
+    if (size === 1) { size = u64beNum(dv, off + 8); hdr = 16; }
+    else if (size === 0) size = end - off;
+    if (size < hdr) break;
+    const childStart = off + hdr;
+    const childEnd = Math.min(off + size, end);
+    if (t === type) result.push({ start: childStart, end: childEnd });
+    off = childEnd;
+  }
+  return result;
+}
+
 // MP4 varlen（ES 描述符长度）
 function readVarlen(dv, pos, end) {
   let value = 0;
@@ -303,58 +329,74 @@ function parseM4a(dv) {
   const end = dv.byteLength;
   const moov = findAtom(dv, 0, end, 'moov');
   if (!moov) return null;
-  const trak = findAtom(dv, moov.start, moov.end, 'trak');
-  if (!trak) return null;
-  const mdia = findAtom(dv, trak.start, trak.end, 'mdia');
-  if (!mdia) return null;
+  const traks = findAllAtoms(dv, moov.start, moov.end, 'trak');
+  if (!traks.length) return null;
 
-  let sampleRate = null;
-  let durationSec = null;
-  const mdhd = findAtom(dv, mdia.start, mdia.end, 'mdhd');
-  if (mdhd) {
-    const m = parseMdhd(dv, mdhd);
-    if (m && m.timescale) {
-      sampleRate = m.timescale;
-      durationSec = m.duration / m.timescale;
+  // 遍历所有 trak，优先选取音频轨道（soun 或包含 mp4a/enca/alac）
+  for (const trak of traks) {
+    const mdia = findAtom(dv, trak.start, trak.end, 'mdia');
+    if (!mdia) continue;
+
+    const hdlr = findAtom(dv, mdia.start, mdia.end, 'hdlr');
+    if (hdlr && hdlr.start + 12 <= hdlr.end) {
+      const handlerType = ascii(dv, hdlr.start + 8, 4);
+      if (handlerType !== 'soun') continue;
     }
-  }
 
-  let bitrateKbps = null;
-  let channels = null;
-  const minf = findAtom(dv, mdia.start, mdia.end, 'minf');
-  const stbl = minf && findAtom(dv, minf.start, minf.end, 'stbl');
-  const stsd = stbl && findAtom(dv, stbl.start, stbl.end, 'stsd');
-  if (stsd && stsd.start + 8 <= stsd.end) {
-    const entryCount = u32be(dv, stsd.start + 4);
-    let p = stsd.start + 8;
-    for (let i = 0; i < entryCount && p + 8 <= stsd.end; i++) {
-      const size = u32be(dv, p);
-      const type = ascii(dv, p + 4, 4);
-      const seStart = p + 8;
-      const seEnd = Math.min(p + size, stsd.end);
-      if ((type === 'mp4a' || type === 'enca' || type === 'alac') && seStart + 20 <= seEnd) {
-        channels = u16be(dv, seStart + 16); // AudioSampleEntry.channelcount
-        const esds = findAtom(dv, seStart, seEnd, 'esds');
-        if (esds) {
-          const br = parseEsdsBitrate(dv, esds);
-          if (br) {
-            if (br.avgBitrate > 0) bitrateKbps = Math.round(br.avgBitrate / 1000);
-            else if (br.maxBitrate > 0) bitrateKbps = Math.round(br.maxBitrate / 1000);
-          }
-        }
-        break;
+    let sampleRate = null;
+    let durationSec = null;
+    const mdhd = findAtom(dv, mdia.start, mdia.end, 'mdhd');
+    if (mdhd) {
+      const m = parseMdhd(dv, mdhd);
+      if (m && m.timescale) {
+        sampleRate = m.timescale;
+        durationSec = m.duration / m.timescale;
       }
-      p = seEnd;
+    }
+
+    let bitrateKbps = null;
+    let channels = null;
+    let isAudioEntry = false;
+    const minf = findAtom(dv, mdia.start, mdia.end, 'minf');
+    const stbl = minf && findAtom(dv, minf.start, minf.end, 'stbl');
+    const stsd = stbl && findAtom(dv, stbl.start, stbl.end, 'stsd');
+    if (stsd && stsd.start + 8 <= stsd.end) {
+      const entryCount = u32be(dv, stsd.start + 4);
+      let p = stsd.start + 8;
+      for (let i = 0; i < entryCount && p + 8 <= stsd.end; i++) {
+        const size = u32be(dv, p);
+        const type = ascii(dv, p + 4, 4);
+        const seStart = p + 8;
+        const seEnd = Math.min(p + size, stsd.end);
+        if ((type === 'mp4a' || type === 'enca' || type === 'alac') && seStart + 20 <= seEnd) {
+          isAudioEntry = true;
+          channels = u16be(dv, seStart + 16); // AudioSampleEntry.channelcount
+          const esds = findAtom(dv, seStart, seEnd, 'esds');
+          if (esds) {
+            const br = parseEsdsBitrate(dv, esds);
+            if (br) {
+              if (br.avgBitrate > 0) bitrateKbps = Math.round(br.avgBitrate / 1000);
+              else if (br.maxBitrate > 0) bitrateKbps = Math.round(br.maxBitrate / 1000);
+            }
+          }
+          break;
+        }
+        if (size < 8) break;
+        p = seEnd;
+      }
+    }
+
+    if (isAudioEntry || hdlr) {
+      return {
+        format: 'm4a',
+        sampleRate,
+        channels,
+        bitrateKbps,
+        durationSec,
+      };
     }
   }
-
-  return {
-    format: 'm4a',
-    sampleRate,
-    channels,
-    bitrateKbps,
-    durationSec,
-  };
+  return null;
 }
 
 // ---------- 入口 ----------

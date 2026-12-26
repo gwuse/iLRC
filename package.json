@@ -1,0 +1,18 @@
+{
+  "name": "ilrc",
+  "version": "2.0.0",
+  "description": "iLRC — 零依赖现代化浏览器端 LRC/SRT/VTT/ASS 歌词工作室与本地批量处理 CLI",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "ilrc": "./bin/ilrc.mjs"
+  },
+  "scripts": {
+    "start": "node bin/ilrc.mjs serve --open",
+    "serve": "node bin/ilrc.mjs serve",
+    "test": "node --test tests/*.test.mjs"
+  }
+}

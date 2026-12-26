@@ -3,7 +3,7 @@
  * 支持拖拽微调时间戳、行内文本编辑、多重快捷操作与平滑自动跟随
  */
 
-import { formatShortTime } from './lrc-parser.js';
+import { formatShortTime, parseTimeInput } from './lrc-parser.js';
 
 const PX_PER_SEC = 50;
 const TRACK_PAD = 180;
@@ -17,12 +17,18 @@ let selectedLyricId = null;
 let mainScrollEl, scrollContentEl, tracksEl, rulerEl, playheadEl;
 let waveformStickyEl, waveformContainerEl, waveformInnerEl, resumeFollowBtn;
 let duration = 0;
+let effectiveDuration = 0;
 let lyricsRef = [];
 let onAction = null;
 let gridLayer = null;
 let lyricIdSeed = 1;
 let scrollAnimRaf = 0;
 let dragSuppressUntil = 0;
+let blockByIndex = [];
+let blockById = new Map();
+let activeHighlightEl = null;
+let activeSelectedEl = null;
+let currentSearchQuery = '';
 
 const REDUCED_MOTION = typeof window.matchMedia === 'function'
   && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -96,11 +102,18 @@ export function renderTracks(lyrics, dur) {
   lastAutoScrollIdx = -1;
   cancelAutoScrollAnim();
 
+  blockByIndex = new Array(lyrics.length);
+  blockById.clear();
+  activeHighlightEl = null;
+  activeSelectedEl = null;
+
   tracksEl.innerHTML = '';
   tracksEl.appendChild(gridLayer);
   if (playheadEl) tracksEl.appendChild(playheadEl);
 
-  if (!dur || dur <= 0) {
+  const hasAudio = dur && dur > 0;
+  if (!hasAudio && lyrics.length === 0) {
+    effectiveDuration = 0;
     scrollContentEl.style.width = '';
     scrollContentEl.style.height = '';
     rulerEl.innerHTML = '';
@@ -126,7 +139,7 @@ export function renderTracks(lyrics, dur) {
         </svg>
       </div>
       <h2 class="welcome-title">欢迎使用 iLRC</h2>
-      <p class="welcome-tag">专业、直观的浏览器端 LRC 歌词编辑器</p>
+      <p class="welcome-tag">专业、直观的浏览器端 LRC / SRT / VTT / ASS 歌词字幕工作室</p>
       <div class="welcome-actions">
         <button class="welcome-btn welcome-btn-primary" data-welcome-action="import-audio">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 13.5V3.8l4.5-1v9"/><circle cx="5" cy="13" r="2.2" fill="currentColor"/><circle cx="11.5" cy="11.5" r="2.2" fill="currentColor"/></svg>
@@ -134,18 +147,25 @@ export function renderTracks(lyrics, dur) {
         </button>
         <button class="welcome-btn" data-welcome-action="import-lrc">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 1.5h5.5l3.5 3.5v9.5h-9z"/><path d="M9 1.5V5h3.5"/><path d="M5.5 8.5h5M5.5 11.5h5"/></svg>
-          <span>导入 LRC</span>
+          <span>导入歌词 / 字幕</span>
+        </button>
+        <button class="welcome-btn" data-welcome-action="tap-sync">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2" fill="currentColor"/></svg>
+          <span>卡点打轴</span>
+        </button>
+        <button class="welcome-btn" data-welcome-action="load-demo">
+          <span>加载演示歌词</span>
         </button>
       </div>
       <div class="welcome-features">
-        <div class="welcome-feature"><span class="welcome-feature-dot"></span>音频波形可视化</div>
-        <div class="welcome-feature"><span class="welcome-feature-dot"></span>纵向布局，上下调整</div>
-        <div class="welcome-feature"><span class="welcome-feature-dot"></span>时间戳精准对齐</div>
-        <div class="welcome-feature"><span class="welcome-feature-dot"></span>拖拽手柄微调</div>
-        <div class="welcome-feature"><span class="welcome-feature-dot"></span>撤销 / 重做</div>
-        <div class="welcome-feature"><span class="welcome-feature-dot"></span>键盘快捷键</div>
+        <div class="welcome-feature"><span class="welcome-feature-dot"></span>波形对齐与实时打轴</div>
+        <div class="welcome-feature"><span class="welcome-feature-dot"></span>LRC / SRT / VTT / ASS 互转</div>
+        <div class="welcome-feature"><span class="welcome-feature-dot"></span>双语字幕对齐合并</div>
+        <div class="welcome-feature"><span class="welcome-feature-dot"></span>CJK/Shift-JIS 自动识别</div>
+        <div class="welcome-feature"><span class="welcome-feature-dot"></span>时间轴诊断与自动修复</div>
+        <div class="welcome-feature"><span class="welcome-feature-dot"></span>草稿自动保存防丢失</div>
       </div>
-      <div class="welcome-hint">提示: 支持直接拖拽音频或 LRC 文件到窗口任意位置</div>
+      <div class="welcome-hint">提示: 支持直接拖拽音频或 LRC / SRT / VTT / ASS / TXT 文件到窗口任意位置</div>
     `;
     tracksEl.appendChild(emptyWrap);
 
@@ -154,31 +174,50 @@ export function renderTracks(lyrics, dur) {
         const a = btn.getAttribute('data-welcome-action');
         if (a === 'import-audio') document.getElementById('audio-input')?.click();
         else if (a === 'import-lrc') document.getElementById('lrc-input')?.click();
+        else if (a === 'tap-sync') document.getElementById('btn-tap-sync')?.click();
+        else if (a === 'load-demo' && onAction) onAction('loaddemo');
       });
     });
     return;
   }
 
-  if (waveformStickyEl) waveformStickyEl.style.display = '';
-  if (playheadEl) playheadEl.style.display = '';
+  const maxLyricTime = lyrics.length ? lyrics[lyrics.length - 1].time : 0;
+  effectiveDuration = hasAudio ? dur : Math.max(60, Math.ceil(maxLyricTime + 15));
+
+  if (waveformStickyEl) waveformStickyEl.style.display = hasAudio ? '' : 'none';
+  if (playheadEl) playheadEl.style.display = hasAudio ? '' : 'none';
   tracksEl.style.minHeight = '';
 
-  const totalH = Math.max(dur * PX_PER_SEC + TRACK_PAD, mainScrollEl.clientHeight);
+  const totalH = Math.max(effectiveDuration * PX_PER_SEC + TRACK_PAD, mainScrollEl.clientHeight);
   scrollContentEl.style.width = '100%';
   scrollContentEl.style.height = `${totalH}px`;
 
-  const stripW = waveformContainerEl ? waveformContainerEl.clientWidth : 80;
-  if (waveformInnerEl) {
-    waveformInnerEl.style.width = `${totalH}px`;
-    waveformInnerEl.style.height = `${stripW}px`;
+  if (hasAudio) {
+    const stripW = waveformContainerEl ? waveformContainerEl.clientWidth : 80;
+    if (waveformInnerEl) {
+      waveformInnerEl.style.width = `${totalH}px`;
+      waveformInnerEl.style.height = `${stripW}px`;
+    }
+    renderRuler(totalH);
+  } else {
+    rulerEl.innerHTML = '';
   }
 
-  renderRuler(totalH);
   renderGrid(totalH);
 
+  const frag = document.createDocumentFragment();
+  let sameTimeCount = 0;
+  let prevTime = -Infinity;
   for (let i = 0; i < lyrics.length; i++) {
-    renderBlock(i);
+    if (Math.abs(lyrics[i].time - prevTime) < 0.005) {
+      sameTimeCount++;
+    } else {
+      sameTimeCount = 0;
+      prevTime = lyrics[i].time;
+    }
+    frag.appendChild(createBlock(i, sameTimeCount));
   }
+  tracksEl.appendChild(frag);
 
   // 在歌词列表末尾追加：网址 + 赞赏按钮
   const footer = document.createElement('div');
@@ -193,10 +232,9 @@ export function renderTracks(lyrics, dur) {
       <span>支持与打赏</span>
     </button>
   `;
-  // 放置到最后一个歌词块下方的间隙中
   const lastLyric = lyrics.length ? lyrics[lyrics.length - 1] : null;
   const footerTop = lastLyric
-    ? (lastLyric.time * PX_PER_SEC) + BLOCK_H + 24
+    ? (lastLyric.time * PX_PER_SEC) + BLOCK_H + 36
     : TRACK_PAD * 0.5;
   footer.style.top = `${footerTop}px`;
   tracksEl.appendChild(footer);
@@ -207,26 +245,35 @@ export function renderTracks(lyrics, dur) {
       document.getElementById('btn-sponsor')?.click();
     });
   }
+
+  if (currentSearchQuery) {
+    filterTracks(currentSearchQuery);
+  }
 }
 
-function renderBlock(idx) {
+function createBlock(idx, stackOffset = 0) {
   const lyric = lyricsRef[idx];
   const el = document.createElement('div');
   el.className = 'lyric-block';
-  el.title = '点击跳转并停止播放（拖动请使用左侧时间标签）';
+  if (stackOffset > 0) {
+    el.classList.add('lyric-block-stacked');
+  }
+  el.title = '点击跳转并停止播放（拖动左侧时间标签调整时间，双击时间可直接输入）';
   if (lyric.__id === selectedLyricId) {
     el.classList.add('selected');
+    activeSelectedEl = el;
   }
   el.dataset.id = lyric.__id;
   el.dataset.index = idx;
 
-  const top = lyric.time * PX_PER_SEC;
+  const top = lyric.time * PX_PER_SEC + stackOffset * (BLOCK_H + 4);
   el.style.top = `${top}px`;
 
   // 时间戳标签（已与拖拽手柄合并：显示时间，亦可上下拖动）
   const timeValue = document.createElement('span');
   timeValue.className = 'block-time-value';
   timeValue.textContent = formatShortTime(lyric.time);
+  timeValue.title = '双击直接输入时间戳 (如 01:23.45)';
 
   const timeTag = document.createElement('button');
   timeTag.className = 'block-time';
@@ -276,7 +323,8 @@ function renderBlock(idx) {
   plusBtn.innerHTML = `+0.1`;
   plusBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    const newTime = Math.max(0, Math.min(duration, Math.round((lyric.time + 0.1) * 100) / 100));
+    const cap = duration > 0 ? duration : effectiveDuration;
+    const newTime = Math.max(0, Math.min(cap, Math.round((lyric.time + 0.1) * 100) / 100));
     if (onAction) onAction('timechange', lyric.__id, newTime, lyric.time);
   });
   actions.appendChild(plusBtn);
@@ -302,6 +350,42 @@ function renderBlock(idx) {
     if (onAction) onAction('seek', lyric.time);
   });
 
+  // 双击时间标签直接输入时间戳
+  timeValue.addEventListener('dblclick', (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'block-time-input';
+    input.value = formatShortTime(lyric.time);
+    timeValue.replaceWith(input);
+    input.focus();
+    input.select();
+
+    let committed = false;
+    const commit = (apply) => {
+      if (committed) return;
+      committed = true;
+      if (apply) {
+        const parsed = parseTimeInput(input.value);
+        if (parsed !== null) {
+          const cap = duration > 0 ? duration : Math.max(effectiveDuration, parsed + 10);
+          const clamped = Math.max(0, Math.min(cap, Math.round(parsed * 100) / 100));
+          if (clamped !== lyric.time && onAction) {
+            onAction('timechange', lyric.__id, clamped, lyric.time);
+            return;
+          }
+        }
+      }
+      input.replaceWith(timeValue);
+    };
+    input.addEventListener('blur', () => commit(true), { once: true });
+    input.addEventListener('keydown', (ke) => {
+      if (ke.key === 'Enter') { ke.preventDefault(); commit(true); }
+      else if (ke.key === 'Escape') { ke.preventDefault(); commit(false); }
+    });
+  });
+
   // 拖拽逻辑（仅时间标签可拖动；按下即可拖动，未移动时点按仍为跳转）
   const DRAG_THRESHOLD = 4;
   let sy0, st, moved = false;
@@ -322,7 +406,8 @@ function renderBlock(idx) {
       lockAutoScroll(5000);
     }
     const dy = clientY - sy0;
-    const raw = Math.max(0, Math.min(duration, st + dy / PX_PER_SEC));
+    const cap = duration > 0 ? duration : effectiveDuration;
+    const raw = Math.max(0, Math.min(cap, st + dy / PX_PER_SEC));
     const t = Math.round(raw * 100) / 100;
     lyric.time = t;
     el.style.top = `${t * PX_PER_SEC}px`;
@@ -349,6 +434,7 @@ function renderBlock(idx) {
 
     // 鼠标拖拽：按下即开始，移动超过阈值才视为拖动；未拖动保持点按跳转
     triggerEl.addEventListener('mousedown', (e) => {
+      if (e.target.closest('.block-time-input')) return;
       e.preventDefault();
       e.stopPropagation();
       startDrag(e.clientY);
@@ -399,14 +485,17 @@ function renderBlock(idx) {
     makeEditable(txt, lyric);
   });
 
-  tracksEl.appendChild(el);
+  blockByIndex[idx] = el;
+  blockById.set(Number(lyric.__id), el);
+  return el;
 }
 
 export function selectBlock(id) {
   selectedLyricId = id;
-  tracksEl.querySelectorAll('.lyric-block').forEach(b => {
-    b.classList.toggle('selected', Number(b.dataset.id) === Number(id));
-  });
+  if (activeSelectedEl) activeSelectedEl.classList.remove('selected');
+  const nextEl = id != null ? blockById.get(Number(id)) : null;
+  if (nextEl) nextEl.classList.add('selected');
+  activeSelectedEl = nextEl || null;
 }
 
 export function getSelectedLyricId() {
@@ -494,9 +583,10 @@ function makeEditable(txtEl, lyric) {
 
 function renderGrid(totalH) {
   gridLayer.innerHTML = '';
-  const step = duration > 300 ? 30 : duration > 120 ? 10 : duration > 60 ? 5 : 2;
+  const span = effectiveDuration;
+  const step = span > 300 ? 30 : span > 120 ? 10 : span > 60 ? 5 : 2;
 
-  for (let t = 0; t <= duration; t += step) {
+  for (let t = 0; t <= span; t += step) {
     const line = document.createElement('div');
     line.className = 'grid-line';
     line.style.top = `${t * PX_PER_SEC}px`;
@@ -506,9 +596,10 @@ function renderGrid(totalH) {
 
 function renderRuler(totalH) {
   rulerEl.innerHTML = '';
-  const step = duration > 300 ? 30 : duration > 120 ? 10 : duration > 60 ? 5 : 2;
+  const span = effectiveDuration;
+  const step = span > 300 ? 30 : span > 120 ? 10 : span > 60 ? 5 : 2;
 
-  for (let t = 0; t <= duration; t += step) {
+  for (let t = 0; t <= span; t += step) {
     const m = document.createElement('div');
     m.className = 'time-marker';
     m.style.top = `${t * PX_PER_SEC}px`;
@@ -622,7 +713,26 @@ function findActiveIdx(time) {
 }
 
 export function highlightBlock(idx) {
-  tracksEl.querySelectorAll('.lyric-block').forEach(b => {
-    b.classList.toggle('active', parseInt(b.dataset.index, 10) === idx);
-  });
+  if (activeHighlightEl) activeHighlightEl.classList.remove('active');
+  const nextEl = idx >= 0 && idx < blockByIndex.length ? blockByIndex[idx] : null;
+  if (nextEl) nextEl.classList.add('active');
+  activeHighlightEl = nextEl || null;
+}
+
+export function filterTracks(query = '') {
+  currentSearchQuery = query.trim().toLowerCase();
+  const matchedIndices = [];
+  for (let i = 0; i < lyricsRef.length; i++) {
+    const el = blockByIndex[i];
+    if (!el) continue;
+    if (!currentSearchQuery) {
+      el.classList.remove('search-match', 'search-dim');
+    } else {
+      const hit = String(lyricsRef[i].text ?? '').toLowerCase().includes(currentSearchQuery);
+      el.classList.toggle('search-match', hit);
+      el.classList.toggle('search-dim', !hit);
+      if (hit) matchedIndices.push(i);
+    }
+  }
+  return matchedIndices;
 }

@@ -2,6 +2,28 @@
  * 历史记录管理器 — 撤销 / 重做 (Undo / Redo)
  */
 
+function cloneLyrics(lyrics) {
+  const out = new Array(lyrics.length);
+  for (let i = 0; i < lyrics.length; i++) {
+    const item = lyrics[i];
+    out[i] = item.endTime != null
+      ? { time: item.time, text: item.text, endTime: item.endTime }
+      : { time: item.time, text: item.text };
+  }
+  return out;
+}
+
+function isMetaEqual(a, b) {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 export class HistoryManager {
   constructor(maxSize = 60) {
     this.maxSize = maxSize;
@@ -15,7 +37,7 @@ export class HistoryManager {
    */
   push(lyrics, meta, description = '') {
     const snapshot = {
-      lyrics: JSON.parse(JSON.stringify(lyrics)),
+      lyrics: cloneLyrics(lyrics),
       meta: { ...meta },
       description,
       timestamp: Date.now()
@@ -57,7 +79,7 @@ export class HistoryManager {
     const prev = this.undoStack[this.undoStack.length - 1];
     this.notify();
     return {
-      lyrics: JSON.parse(JSON.stringify(prev.lyrics)),
+      lyrics: cloneLyrics(prev.lyrics),
       meta: { ...prev.meta },
       description: prev.description
     };
@@ -70,7 +92,7 @@ export class HistoryManager {
     this.undoStack.push(next);
     this.notify();
     return {
-      lyrics: JSON.parse(JSON.stringify(next.lyrics)),
+      lyrics: cloneLyrics(next.lyrics),
       meta: { ...next.meta },
       description: next.description
     };
@@ -78,7 +100,7 @@ export class HistoryManager {
 
   clear(initialLyrics = [], initialMeta = {}) {
     this.undoStack = [{
-      lyrics: JSON.parse(JSON.stringify(initialLyrics)),
+      lyrics: cloneLyrics(initialLyrics),
       meta: { ...initialMeta },
       description: '初始状态',
       timestamp: Date.now()
@@ -107,10 +129,14 @@ export class HistoryManager {
   }
 
   isEqual(a, b) {
-    if (JSON.stringify(a.meta) !== JSON.stringify(b.meta)) return false;
+    if (!isMetaEqual(a.meta, b.meta)) return false;
     if (a.lyrics.length !== b.lyrics.length) return false;
     for (let i = 0; i < a.lyrics.length; i++) {
-      if (a.lyrics[i].time !== b.lyrics[i].time || a.lyrics[i].text !== b.lyrics[i].text) {
+      if (
+        a.lyrics[i].time !== b.lyrics[i].time ||
+        a.lyrics[i].text !== b.lyrics[i].text ||
+        a.lyrics[i].endTime !== b.lyrics[i].endTime
+      ) {
         return false;
       }
     }
